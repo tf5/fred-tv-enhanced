@@ -54,7 +54,7 @@ extension SourceDomainExtension on Source {
 }
 
 extension FiltersDomainExtension on Filters {
-  pb.Filters toProto({int? pageNumber}) => pb.Filters(
+  pb.Filters toProto({int? pageNumber, bool favoriteGroups = false}) => pb.Filters(
     query: query,
     sourceIds: sourceIds?.map(Int64.new) ?? [],
     mediaTypes: mediaTypes?.map((m) => pb.MediaType.valueOf(m.index)!) ?? [],
@@ -62,7 +62,7 @@ extension FiltersDomainExtension on Filters {
     page: pageNumber ?? page,
     seriesId: seriesId != null ? Int64(seriesId!) : null,
     season: seasonId != null ? Int64(seasonId!) : null,
-    groupId: groupId != null ? Int64(groupId!) : null,
+    groupId: favoriteGroups ? Int64(-1) : groupId != null ? Int64(groupId!) : null,
     useKeywords: useKeywords,
     sort: sort?.index ?? SortType.provider.index,
   );

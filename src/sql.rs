@@ -93,6 +93,14 @@ CREATE INDEX index_channel_user_data_last_watched ON channel_user_data(last_watc
 
 ANALYZE;
 "#,
+    ), M::up(
+        r#"
+CREATE TABLE favorite_groups (
+  source_id INTEGER NOT NULL,
+  group_name TEXT NOT NULL,
+  PRIMARY KEY (source_id, group_name)
+);
+"#,
     )]);
     migrations.to_latest(&mut conn)?;
     Ok(())
@@ -619,6 +627,10 @@ fn page_offset(page: u32) -> i64 {
 }
 
 pub fn search(filters: Filters) -> Result<Vec<Channel>> {
+    // The existing group_id field reserves -1 for the favorites group list.
+    if filters.view_type == view_type::FAVORITES && filters.group_id == Some(-1) {
+        return search_group(filters);
+    }
     if filters.view_type == view_type::CATEGORIES
         && filters.group_id.is_none()
         && filters.series_id.is_none()
@@ -822,25 +834,30 @@ pub fn search_group(filters: Filters) -> Result<Vec<Channel>> {
     let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + filters.source_ids.len());
     let mut sql_query = format!(
         r#"
-        SELECT *
+        SELECT groups.*, (SELECT name FROM sources WHERE sources.id = groups.source_id) AS source_name,
+            EXISTS(SELECT 1 FROM user_db.favorite_groups f
+                WHERE f.source_id = groups.source_id AND f.group_name = groups.name) AS favorite
         FROM groups
         WHERE ({})
-        AND source_id in ({})
-        AND (media_type IS NULL OR media_type in ({}))
+        AND groups.source_id in ({})
+        AND (groups.media_type IS NULL OR groups.media_type in ({}))
     "#,
         get_keywords_sql(keywords.len()),
         generate_placeholders(filters.source_ids.len()),
         generate_placeholders(media_types.len())
     );
+    if filters.group_id == Some(-1) {
+        sql_query += "\nAND EXISTS (SELECT 1 FROM user_db.favorite_groups f WHERE f.source_id = groups.source_id AND f.group_name = groups.name)";
+    }
     if filters.sort != sort_type::PROVIDER {
         let order = match filters.sort {
             sort_type::ALPHABETICAL_ASC => "ASC",
             sort_type::ALPHABETICAL_DESC => "DESC",
             _ => "ASC",
         };
-        sql_query += &format!("\nORDER BY name {}, id", order);
+        sql_query += &format!("\nORDER BY groups.name {}, groups.id", order);
     } else {
-        sql_query += "\nORDER BY id";
+        sql_query += "\nORDER BY groups.id";
     }
     sql_query += "\nLIMIT ?, ?";
     params.extend(to_to_sql(&keywords));
@@ -860,13 +877,13 @@ fn row_to_group(row: &Row) -> std::result::Result<Channel, rusqlite::Error> {
     let channel = Channel {
         id: row.get("id")?,
         name: row.get("name")?,
-        group: None,
+        group: row.get("source_name")?,
         image: row.get("image")?,
         media_type: media_type::GROUP,
         url: None,
         series_id: None,
         group_id: None,
-        favorite: false,
+        favorite: row.get("favorite")?,
         source_id: row.get("source_id")?,
         stream_id: None,
         tv_archive: None,
@@ -899,6 +916,7 @@ fn row_to_channel(row: &Row) -> std::result::Result<Channel, rusqlite::Error> {
 pub fn delete_source(id: i64) -> Result<()> {
     let mut sql = get_conn()?;
     let tx = sql.transaction()?;
+    tx.execute("DELETE FROM user_db.favorite_groups WHERE source_id = ?", [id])?;
     tx.execute(
         r#"
         DELETE FROM channels
@@ -952,6 +970,21 @@ pub fn source_name_exists(name: &str) -> Result<bool> {
 }
 
 pub fn favorite_channel(channel_id: i64, favorite: bool) -> Result<()> {
+    if channel_id < 0 {
+        let sql = get_conn()?;
+        if favorite {
+            sql.execute(
+                "INSERT OR IGNORE INTO user_db.favorite_groups (source_id, group_name) SELECT source_id, name FROM groups WHERE id = ?",
+                [-channel_id],
+            )?;
+        } else {
+            sql.execute(
+                "DELETE FROM user_db.favorite_groups WHERE (source_id, group_name) = (SELECT source_id, name FROM groups WHERE id = ?)",
+                [-channel_id],
+            )?;
+        }
+        return Ok(());
+    }
     let sql = get_user_conn()?;
     sql.execute(
         r#"

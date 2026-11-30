@@ -20,6 +20,7 @@ class ChannelTile extends StatefulWidget {
   final Function(Node node) setNode;
   final VoidCallback? onFocusNavbar;
   final VoidCallback onSelect;
+  final VoidCallback? onFavoriteChanged;
   final bool autofocus;
   const ChannelTile({
     super.key,
@@ -27,6 +28,7 @@ class ChannelTile extends StatefulWidget {
     required this.setNode,
     required this.parentContext,
     required this.onSelect,
+    this.onFavoriteChanged,
     this.onFocusNavbar,
     this.autofocus = false,
   });
@@ -151,21 +153,23 @@ class _ChannelTileState extends State<ChannelTile> {
   }
 
   Future<void> favorite() async {
-    if (widget.channel.mediaType == MediaType.group) return;
     await Error.tryAsyncNoLoading(() async {
-      await NativeBridge.instance.favorite(
-        widget.channel.id!,
-        !widget.channel.favorite,
-      );
+      final isFavorite = !widget.channel.favorite;
+      if (widget.channel.mediaType == MediaType.group) {
+        await NativeBridge.instance.favoriteGroup(widget.channel.id!, isFavorite);
+      } else {
+        await NativeBridge.instance.favorite(widget.channel.id!, isFavorite);
+      }
       if (!mounted) return;
       setState(() {
-        widget.channel.favorite = !widget.channel.favorite;
+        widget.channel.favorite = isFavorite;
       });
+      widget.onFavoriteChanged?.call();
       Error.showSnackBar(
-        const SnackBar(
+        SnackBar(
           persist: false,
-          content: Text("Added to favorites"),
-          duration: Duration(milliseconds: 500),
+          content: Text(isFavorite ? "Added to favorites" : "Removed from favorites"),
+          duration: const Duration(milliseconds: 500),
         ),
       );
     });
@@ -282,9 +286,13 @@ class _ChannelTileState extends State<ChannelTile> {
                   flex: 3,
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 20.0),
-                    child: Align(
+                      child: Align(
                       alignment: Alignment.centerLeft,
-                      child: Text(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                        Text(
                         widget.channel.name,
                         textAlign: TextAlign.left,
                         maxLines: 2,
@@ -295,16 +303,30 @@ class _ChannelTileState extends State<ChannelTile> {
                           ).textTheme.titleMedium?.fontSize!,
                           fontWeight: FontWeight.w600,
                         ),
+                        if (widget.channel.mediaType == MediaType.group &&
+                            widget.channel.group != null)
+                          Text(widget.channel.group!, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
-                if (widget.channel.favorite)
+                if (widget.channel.mediaType == MediaType.group)
+                  IconButton(
+                    tooltip: widget.channel.favorite
+                        ? "Remove group from favorites"
+                        : "Add group to favorites",
+                    icon: Icon(
+                      widget.channel.favorite ? Icons.star : Icons.star_border,
+                      color: widget.channel.favorite ? Colors.amber : null,
+                    ),
+                    onPressed: favorite,
+                  )
+                else if (widget.channel.favorite)
                   const Padding(
                     padding: EdgeInsets.only(right: 8.0),
-                    child: Center(
-                      child: Icon(Icons.star, size: 25, color: Colors.amber),
-                    ),
+                    child: Center(child: Icon(Icons.star, size: 25, color: Colors.amber)),
                   ),
               ],
             ),

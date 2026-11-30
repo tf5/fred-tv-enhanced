@@ -168,8 +168,12 @@ class NativeBridge {
     return result.boolMessage.value;
   }
 
-  Future<List<Channel>> getChannels(Filters filters, {int? pageNumber}) async {
-    final request = filters.toProto(pageNumber: pageNumber);
+  Future<List<Channel>> getChannels(
+    Filters filters, {
+    int? pageNumber,
+    bool favoriteGroups = false,
+  }) async {
+    final request = filters.toProto(pageNumber: pageNumber, favoriteGroups: favoriteGroups);
     final result = await _executeWithMsg(request, (id, ptr, len, cb) {
       _bindings.get_channels(id, cb, ptr, len);
     });
@@ -184,6 +188,9 @@ class NativeBridge {
       },
     );
   }
+
+  Future<void> favoriteGroup(int groupId, bool isFavorite) =>
+      favorite(-groupId, isFavorite);
 
   Future<Settings> getSettings() async {
     final result = await _executeAsync((id, cb) {

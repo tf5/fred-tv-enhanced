@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -18,6 +19,7 @@ import 'package:open_tv/models/view_type.dart';
 import 'package:open_tv/select_dialog.dart';
 import 'package:open_tv/error.dart';
 import 'package:open_tv/utils.dart';
+import 'package:path_provider/path_provider.dart';
 
 class Home extends StatefulWidget {
   final HomeManager home;
@@ -46,6 +48,7 @@ class _HomeState extends State<Home> {
   int currentlyFocusedChannel = 0;
   bool isLoading = false;
   int _loadGeneration = 0;
+  bool _favoriteGroups = false;
   int? previousScroll;
   bool scrolledDeepEnough = false;
 
@@ -60,6 +63,17 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> initializeAsync() async {
+    if (widget.home.filters.viewType == ViewType.favorites) {
+      try {
+        final directory = await getApplicationSupportDirectory();
+        final file = File('${directory.path}/favorite-section.txt');
+        final groups = await file.exists() && (await file.readAsString()) == 'groups';
+        if (!mounted) return;
+        setState(() => _favoriteGroups = groups);
+      } catch (_) {
+        // Keep the default tab when the preference cannot be read.
+      }
+    }
     if (widget.home.filters.sourceIds == null) {
       final sources = await NativeBridge.instance.getEnabledSourcesMinimal();
       widget.home.filters.sourceIds = sources;
@@ -121,6 +135,7 @@ class _HomeState extends State<Home> {
       final result = await NativeBridge.instance.getChannels(
         filters,
         pageNumber: page,
+        favoriteGroups: filters.viewType == ViewType.favorites && _favoriteGroups,
       );
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
@@ -138,6 +153,24 @@ class _HomeState extends State<Home> {
       }
     } finally {
       if (generation == _loadGeneration) isLoading = false;
+    }
+  }
+
+  Future<void> selectFavoriteSection(bool groups) async {
+    if (_favoriteGroups == groups) return;
+    setState(() {
+      _favoriteGroups = groups;
+      channels = [];
+      currentlyFocusedChannel = 0;
+      reachedMax = true;
+    });
+    if (_scrollController.hasClients) _scrollController.jumpTo(0);
+    unawaited(load());
+    try {
+      final directory = await getApplicationSupportDirectory();
+      await File('${directory.path}/favorite-section.txt').writeAsString(groups ? 'groups' : 'channels');
+    } catch (_) {
+      // The selected section still works for the current session.
     }
   }
 
@@ -336,6 +369,21 @@ class _HomeState extends State<Home> {
               return CustomScrollView(
                 controller: _scrollController,
                 slivers: [
+                  if (widget.home.filters.viewType == ViewType.favorites &&
+                      widget.home.node == null)
+                    SliverToBoxAdapter(
+                      child: Center(
+                        child: SegmentedButton<bool>(
+                          segments: const [
+                            ButtonSegment(value: false, label: Text('Channels')),
+                            ButtonSegment(value: true, label: Text('Groups')),
+                          ],
+                          selected: {_favoriteGroups},
+                          onSelectionChanged: (selection) =>
+                              selectFavoriteSection(selection.first),
+                        ),
+                      ),
+                    ),
                   SliverToBoxAdapter(
                     child: Padding(
                       padding: const EdgeInsets.all(16),
@@ -415,11 +463,15 @@ class _HomeState extends State<Home> {
                       delegate: SliverChildBuilderDelegate((context, index) {
                         final channel = channels[index];
                         return ChannelTile(
+                          key: ValueKey('${channel.mediaType}-${channel.id}'),
                           channel: channel,
                           parentContext: context,
                           setNode: setNode,
                           autofocus: index == currentlyFocusedChannel,
                           onSelect: () => currentlyFocusedChannel = index,
+                          onFavoriteChanged: widget.home.filters.viewType == ViewType.favorites
+                              ? () => load()
+                              : null,
                         );
                       }, childCount: channels.length),
                       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
