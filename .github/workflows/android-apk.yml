@@ -52,6 +52,8 @@ jobs:
         env:
           ORG_GRADLE_PROJECT_fredTvPreview: 'true'
         run: |
+          mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          cp ../.github/gradle/maven-central-mirror.init.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/"
           flutter pub get
           flutter build apk --release --no-pub --target-platform android-arm64 --split-per-abi
 

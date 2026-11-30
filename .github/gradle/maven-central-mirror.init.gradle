@@ -1,0 +1,30 @@
+// Shared GitHub-hosted runners can hit Maven Central's request limits.
+def centralMirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+def useCentralMirror = { repositories ->
+    repositories.withType(MavenArtifactRepository).all { repository ->
+        if (repository.url?.host == 'repo.maven.apache.org') {
+            repository.url = centralMirror
+        }
+    }
+}
+
+gradle.beforeSettings { settings ->
+    def repositories = settings.pluginManagement.repositories
+    // Resolve Maven Central dependencies before the plugin portal can redirect to Central.
+    repositories.maven { url = centralMirror }
+    useCentralMirror(repositories)
+    useCentralMirror(settings.dependencyResolutionManagement.repositories)
+}
+
+gradle.settingsEvaluated { settings ->
+    def repositories = settings.pluginManagement.repositories
+    // Flutter's included Gradle build relies on the implicit plugin portal.
+    if (repositories.size() == 1) {
+        repositories.gradlePluginPortal()
+    }
+}
+
+gradle.beforeProject { project ->
+    useCentralMirror(project.repositories)
+    useCentralMirror(project.buildscript.repositories)
+}
