@@ -1,0 +1,71 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [dev-2.0.3]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      FRED_TV_ANDROID_NDK: '29.0.14206865'
+      FRED_TV_ANDROID_BUILD_TOOLS: '36.0.0'
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: '3.44.4'
+
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager 'platforms;android-36' \
+            "build-tools;${FRED_TV_ANDROID_BUILD_TOOLS}" \
+            "ndk;${FRED_TV_ANDROID_NDK}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${FRED_TV_ANDROID_NDK}" >> "$GITHUB_ENV"
+
+      - name: Build Rust library for ARM64
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal --target aarch64-linux-android
+          cargo +1.94.0 install cargo-ndk --version 4.1.2 --locked
+          cargo +1.94.0 ndk -t arm64-v8a --platform 24 \
+            -o flutter/android/app/src/main/jniLibs build --release --locked
+
+      - name: Build Fred TV Preview APK
+        working-directory: flutter
+        env:
+          ORG_GRADLE_PROJECT_fredTvPreview: 'true'
+        run: |
+          flutter pub get
+          flutter build apk --release --no-pub --target-platform android-arm64 --split-per-abi
+
+      - name: Verify installable APK
+        run: |
+          build_tools="${ANDROID_HOME}/build-tools/${FRED_TV_ANDROID_BUILD_TOOLS}"
+          apk=flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          "$build_tools/apksigner" verify "$apk"
+          apk_info="$("$build_tools/aapt" dump badging "$apk")"
+          grep -F "package: name='dev.fredol.open_tv.preview'" <<< "$apk_info"
+          unzip -t "$apk" 'lib/arm64-v8a/libfred_tv_lib.so'
+          cp "$apk" fred-tv-preview-arm64.apk
+
+      - name: Upload APK for installation
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          path: fred-tv-preview-arm64.apk
+          archive: false
+          if-no-files-found: error
+          overwrite: true
