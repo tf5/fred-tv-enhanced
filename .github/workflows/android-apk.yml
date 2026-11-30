@@ -30,15 +30,18 @@ jobs:
           channel: stable
           flutter-version: '3.44.4'
 
-      - name: Install Android SDK and NDK
-        run: |
-          sdkmanager 'platforms;android-36' \
-            "build-tools;${FRED_TV_ANDROID_BUILD_TOOLS}" \
-            "ndk;${FRED_TV_ANDROID_NDK}"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${FRED_TV_ANDROID_NDK}" >> "$GITHUB_ENV"
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: >-
+            platform-tools
+            platforms;android-36
+            build-tools;${{ env.FRED_TV_ANDROID_BUILD_TOOLS }}
+            ndk;${{ env.FRED_TV_ANDROID_NDK }}
 
       - name: Build Rust library for ARM64
         run: |
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${FRED_TV_ANDROID_NDK}"
           rustup toolchain install 1.94.0 --profile minimal --target aarch64-linux-android
           cargo +1.94.0 install cargo-ndk --version 4.1.2 --locked
           cargo +1.94.0 ndk -t arm64-v8a --platform 24 \
