@@ -35,7 +35,7 @@ class Home extends StatefulWidget {
 
 class _HomeState extends State<Home> {
   Timer? _debounce;
-  bool reachedMax = false;
+  bool reachedMax = true;
   final int pageSize = 36;
   List<Channel> channels = [];
   TextEditingController searchController = TextEditingController();
@@ -45,6 +45,7 @@ class _HomeState extends State<Home> {
   final ScrollController _scrollController = ScrollController();
   int currentlyFocusedChannel = 0;
   bool isLoading = false;
+  int _loadGeneration = 0;
   int? previousScroll;
   bool scrolledDeepEnough = false;
 
@@ -74,7 +75,7 @@ class _HomeState extends State<Home> {
     if (!mounted) return;
     if (widget.firstLaunch) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        Utils.maybeShowWhatsNew(context);
+        if (mounted) Utils.maybeShowWhatsNew(context);
       });
     }
   }
@@ -109,39 +110,49 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> load([bool more = false]) async {
-    if (more) {
-      widget.home.filters.page++;
-    } else {
-      widget.home.filters.page = 1;
-    }
-    await Error.tryAsyncNoLoading(() async {
-      List<Channel> channels = await NativeBridge.instance.getChannels(
-        widget.home.filters,
+    if (!mounted || (more && (isLoading || reachedMax))) return;
+    final generation = more ? _loadGeneration : ++_loadGeneration;
+    final filters = widget.home.filters;
+    final page = more ? filters.page + 1 : 1;
+    isLoading = true;
+    if (!more) reachedMax = true;
+
+    try {
+      final result = await NativeBridge.instance.getChannels(
+        filters,
+        pageNumber: page,
       );
-      if (!more) {
-        setState(() {
-          this.channels = channels;
-        });
-      } else {
-        setState(() {
-          this.channels.addAll(channels);
-        });
+      if (!mounted || generation != _loadGeneration) return;
+      setState(() {
+        filters.page = page;
+        if (more) {
+          channels.addAll(result);
+        } else {
+          channels = result;
+        }
+        reachedMax = result.length < pageSize;
+      });
+    } catch (error, stackTrace) {
+      if (mounted && generation == _loadGeneration) {
+        await Error.handleError('$error\n\n-- Dart Stack Trace --\n$stackTrace');
       }
-      reachedMax = channels.length < pageSize;
-    });
+    } finally {
+      if (generation == _loadGeneration) isLoading = false;
+    }
   }
 
   @override
   void dispose() {
     _scrollController.dispose();
     _debounce?.cancel();
+    searchController.dispose();
     _searchFocusNode.dispose();
     _keywordsFocusNode.dispose();
     _sortFocusNode.dispose();
     super.dispose();
   }
 
-  void _scrollListener() async {
+  void _scrollListener() {
     final bool shouldShow = _scrollController.offset > 200;
 
     if (scrolledDeepEnough != shouldShow) {
@@ -149,16 +160,8 @@ class _HomeState extends State<Home> {
     }
 
     if (_scrollController.position.pixels >=
-            _scrollController.position.maxScrollExtent * 0.75 &&
-        !isLoading &&
-        !reachedMax) {
-      setState(() {
-        isLoading = true;
-      });
-      await load(true);
-      setState(() {
-        isLoading = false;
-      });
+        _scrollController.position.maxScrollExtent * 0.75) {
+      unawaited(load(true));
     }
   }
 

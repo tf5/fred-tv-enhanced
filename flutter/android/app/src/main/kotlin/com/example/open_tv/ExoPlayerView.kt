@@ -22,13 +22,15 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
-import androidx.media3.exoplayer.util.EventLogger
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
@@ -36,6 +38,7 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.platform.PlatformView
+import java.net.SocketTimeoutException
 import java.util.Locale
 
 class ExoPlayerView(
@@ -56,12 +59,15 @@ class ExoPlayerView(
     private val player: ExoPlayer
     private val playerView: PlayerView
     private val root: FrameLayout
+    private val playbackError: View
+    private val retryButton: View
 
     private var zoomed = false
     private var reconnecting = false
     private var reconnectAttempts = 0
     private var stopped = false
     private var inPip = false
+    private val resetReconnectAttempts = Runnable { reconnectAttempts = 0 }
 
     companion object {
         var active: ExoPlayerView? = null
@@ -71,6 +77,8 @@ class ExoPlayerView(
         const val PIP_MIN_RATIO = 0.42f
         const val PIP_MAX_RATIO = 2.39f
         val RECONNECT_DELAYS_MS = longArrayOf(1_000L, 3_000L, 5_000L)
+        const val STABLE_PLAYBACK_MS = 30_000L
+        const val MAX_LOAD_RETRIES = 2
         const val BUFFER_MIN_MS = 30_000
         const val BUFFER_MAX_MS = 60_000
         const val BUFFER_FOR_PLAYBACK_MS = 10_000
@@ -85,7 +93,14 @@ class ExoPlayerView(
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(context)
                     .setDataSourceFactory(createHttpFactory(params))
-                    .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(999))
+                    .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy(MAX_LOAD_RETRIES) {
+                        override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorInfo): Long {
+                            if (loadErrorInfo.errorCount > MAX_LOAD_RETRIES ||
+                                !isTransientFailure(loadErrorInfo.exception)
+                            ) return C.TIME_UNSET
+                            return super.getRetryDelayMsFor(loadErrorInfo)
+                        }
+                    })
             )
             .setLoadControl(tolerantLoadControl())
             .setSeekBackIncrementMs(SEEK_INCREMENT_MS)
@@ -95,7 +110,12 @@ class ExoPlayerView(
             .inflate(R.layout.exo_player_container, null) as FrameLayout
         root.keepScreenOn = true
         playerView = root.findViewById(R.id.player_view)
-        if (debug) player.addAnalyticsListener(EventLogger(DIAG_TAG))
+        playbackError = root.findViewById(R.id.playback_error)
+        retryButton = root.findViewById(R.id.retry_playback)
+        retryButton.setOnClickListener {
+            reconnectAttempts = 0
+            startPlayback(player.currentPosition)
+        }
         attachPlayer()
         bindControls()
         observeForReconnect()
@@ -176,17 +196,23 @@ class ExoPlayerView(
     private fun observeForReconnect() {
         player.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                if (debug) Log.e(DIAG_TAG, "onPlayerError code=${error.errorCodeName} cause=${error.cause}", error)
-                if (isLive) scheduleReconnect()
+                if (debug) Log.e(DIAG_TAG, "onPlayerError code=${error.errorCodeName}")
+                handlePlaybackFailure(
+                    isTransientErrorCode(error.errorCode) || isTransientFailure(error.cause),
+                )
             }
 
             override fun onPlaybackStateChanged(state: Int) {
                 if (debug) Log.i(DIAG_TAG, "onPlaybackStateChanged state=${stateName(state)}")
-                when (state) {
-                    Player.STATE_READY -> reconnectAttempts = 0
-                    Player.STATE_ENDED -> if (isLive) scheduleReconnect()
-                }
+                if (state == Player.STATE_ENDED && isLive) handlePlaybackFailure(retryable = true)
                 holdControllerWhenIdle()
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                handler.removeCallbacks(resetReconnectAttempts)
+                if (isLive && isPlaying && !stopped) {
+                    handler.postDelayed(resetReconnectAttempts, STABLE_PLAYBACK_MS)
+                }
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -202,7 +228,7 @@ class ExoPlayerView(
     private fun holdControllerWhenIdle() {
         val hold = !isLive && (!player.playWhenReady || player.playbackState == Player.STATE_ENDED)
         playerView.controllerShowTimeoutMs = if (hold) 0 else CONTROLLER_TIMEOUT_MS
-        if (hold && !inPip) playerView.showController()
+        if (hold && !inPip && playbackError.visibility != View.VISIBLE) playerView.showController()
     }
 
     fun onHostStop() {
@@ -220,7 +246,7 @@ class ExoPlayerView(
     fun onHostStart() {
         if (!stopped) return
         stopped = false
-        if (isLive) {
+        if (isLive && playbackError.visibility != View.VISIBLE) {
             reconnectAttempts = 0
             startPlayback()
         }
@@ -257,9 +283,10 @@ class ExoPlayerView(
         else -> "UNKNOWN($state)"
     }
 
-    private fun startPlayback() {
+    private fun startPlayback(positionMs: Long = startPositionMs) {
+        playbackError.visibility = View.GONE
         player.setMediaItem(MediaItem.fromUri(Uri.parse(url)))
-        if (!isLive && startPositionMs > 0) player.seekTo(startPositionMs)
+        if (!isLive && positionMs > 0) player.seekTo(positionMs)
         player.playWhenReady = true
         player.prepare()
     }
@@ -390,6 +417,10 @@ class ExoPlayerView(
     fun dispatchDpad(event: KeyEvent): Boolean {
         val keyCode = event.keyCode
         if (!isNavOrSelect(keyCode)) return false
+        if (playbackError.visibility == View.VISIBLE) {
+            retryButton.requestFocus()
+            return retryButton.dispatchKeyEvent(event) || isDirection(keyCode)
+        }
 
         if (controlsNeedWaking()) {
             if (event.action == KeyEvent.ACTION_DOWN) wakeControls()
@@ -449,10 +480,18 @@ class ExoPlayerView(
         else -> View.FOCUS_RIGHT
     }
 
-    private fun scheduleReconnect() {
+    private fun handlePlaybackFailure(retryable: Boolean) {
         if (reconnecting || stopped) return
+        handler.removeCallbacks(resetReconnectAttempts)
+        if (!isLive || !retryable || reconnectAttempts >= RECONNECT_DELAYS_MS.size) {
+            playbackError.visibility = View.VISIBLE
+            player.pause()
+            playerView.hideController()
+            if (!inPip) retryButton.requestFocus()
+            return
+        }
         reconnecting = true
-        val delay = RECONNECT_DELAYS_MS[reconnectAttempts.coerceAtMost(RECONNECT_DELAYS_MS.lastIndex)]
+        val delay = RECONNECT_DELAYS_MS[reconnectAttempts]
         if (debug) Log.w(DIAG_TAG, "scheduleReconnect attempt=$reconnectAttempts delayMs=$delay")
         reconnectAttempts++
         handler.postDelayed({
@@ -460,6 +499,22 @@ class ExoPlayerView(
             startPlayback()
         }, delay)
     }
+
+    private fun isTransientFailure(cause: Throwable?): Boolean =
+        generateSequence(cause) { it.cause }.any {
+            when (it) {
+                is HttpDataSource.InvalidResponseCodeException ->
+                    it.responseCode == 408 || it.responseCode == 429 || it.responseCode in 500..599
+                is DataSourceException -> isTransientErrorCode(it.reason)
+                is SocketTimeoutException -> true
+                else -> false
+            }
+        }
+
+    private fun isTransientErrorCode(code: Int): Boolean =
+        code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+            code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+            code == PlaybackException.ERROR_CODE_TIMEOUT
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {

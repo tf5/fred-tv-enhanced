@@ -168,8 +168,9 @@ class NativeBridge {
     return result.boolMessage.value;
   }
 
-  Future<List<Channel>> getChannels(Filters filters) async {
-    final result = await _executeWithMsg(filters.toProto(), (id, ptr, len, cb) {
+  Future<List<Channel>> getChannels(Filters filters, {int? pageNumber}) async {
+    final request = filters.toProto(pageNumber: pageNumber);
+    final result = await _executeWithMsg(request, (id, ptr, len, cb) {
       _bindings.get_channels(id, cb, ptr, len);
     });
     return result.channelList.channels.map((c) => c.toDomain()).toList();

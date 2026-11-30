@@ -14,4 +14,31 @@
         app:show_subtitle_button="true"
         app:auto_show="false"
         app:controller_layout_id="@layout/custom_player_control_view" />
+
+    <LinearLayout
+        android:id="@+id/playback_error"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="@android:color/black"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="16dp"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:accessibilityLiveRegion="polite"
+            android:gravity="center"
+            android:text="@string/exo_playback_error"
+            android:textColor="@android:color/white"
+            android:textSize="16sp" />
+
+        <Button
+            android:id="@+id/retry_playback"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/exo_retry" />
+    </LinearLayout>
 </FrameLayout>

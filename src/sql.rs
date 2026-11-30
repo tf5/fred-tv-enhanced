@@ -434,15 +434,28 @@ pub fn insert_season(tx: &Transaction, season: Season) -> Result<i64> {
 pub fn insert_channel(tx: &Transaction, channel: Channel, modified: i64) -> Result<i64> {
     Ok(tx.prepare_cached(
         r#"
-INSERT INTO channels (name, group_id, image, url, source_id, media_type, series_id, stream_id, tv_archive, season_id, episode_num, modified)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (name, source_id, url, COALESCE(series_id, -1), COALESCE(season_id, -1))
+INSERT INTO channels (id, name, group_id, image, url, source_id, media_type, series_id, stream_id, tv_archive, season_id, episode_num, modified)
+VALUES (
+    CASE WHEN ?8 IS NOT NULL THEN COALESCE(
+        -- Prefer an exact legacy match so existing duplicates do not cause a uniqueness error.
+        (SELECT id FROM channels WHERE name = ?1 AND source_id = ?5 AND url = ?4
+            AND COALESCE(series_id, -1) = COALESCE(?7, -1)
+            AND COALESCE(season_id, -1) = COALESCE(?10, -1)),
+        (SELECT id FROM channels WHERE stream_id = ?8 AND source_id = ?5
+            AND media_type = ?6 AND series_id IS ?7 ORDER BY id LIMIT 1)
+    ) END,
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+)
+ON CONFLICT
 DO UPDATE SET
+    name = excluded.name,
+    url = excluded.url,
     group_id = excluded.group_id,
     media_type = excluded.media_type,
     stream_id = excluded.stream_id,
     image = excluded.image,
     tv_archive = excluded.tv_archive,
+    season_id = excluded.season_id,
     episode_num = excluded.episode_num,
     modified = excluded.modified
 RETURNING id;
@@ -601,6 +614,10 @@ pub fn update_settings(map: HashMap<String, Option<String>>) -> Result<()> {
     Ok(())
 }
 
+fn page_offset(page: u32) -> i64 {
+    i64::from(page.saturating_sub(1)) * i64::from(PAGE_SIZE)
+}
+
 pub fn search(filters: Filters) -> Result<Vec<Channel>> {
     if filters.view_type == view_type::CATEGORIES
         && filters.group_id.is_none()
@@ -612,7 +629,7 @@ pub fn search(filters: Filters) -> Result<Vec<Channel>> {
         return search_series(filters);
     }
     let sql = get_conn()?;
-    let offset: u16 = filters.page as u16 * PAGE_SIZE as u16 - PAGE_SIZE as u16;
+    let offset = page_offset(filters.page);
     let media_types = match filters.series_id.is_some() {
         true => vec![1],
         false => filters.media_types.clone().unwrap_or(vec![]),
@@ -660,11 +677,13 @@ pub fn search(filters: Filters) -> Result<Vec<Channel>> {
     };
     if filters.view_type == view_type::HISTORY {
         sql_query += "\nAND u.last_watched IS NOT NULL";
-        sql_query += "\nORDER BY u.last_watched DESC";
+        sql_query += "\nORDER BY u.last_watched DESC, c.id";
     } else if filters.season.is_some() {
-        sql_query += &format!("\nORDER BY episode_num {0}, name {0}", order)
+        sql_query += &format!("\nORDER BY episode_num {0}, name {0}, c.id", order);
     } else if filters.sort != sort_type::PROVIDER {
-        sql_query += &format!("\nORDER BY name {}", order);
+        sql_query += &format!("\nORDER BY name {}, c.id", order);
+    } else {
+        sql_query += "\nORDER BY c.id";
     }
     sql_query += "\nLIMIT ?, ?";
     let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(
@@ -693,7 +712,7 @@ pub fn search(filters: Filters) -> Result<Vec<Channel>> {
 
 fn search_series(filters: Filters) -> Result<Vec<Channel>> {
     let sql = get_conn()?;
-    let offset: u16 = filters.page as u16 * PAGE_SIZE as u16 - PAGE_SIZE as u16;
+    let offset = page_offset(filters.page);
     let query = filters.query.unwrap_or("".to_string());
     let keywords: Vec<String> = match filters.use_keywords {
         true => query
@@ -790,7 +809,7 @@ pub fn series_has_episodes(series_id: i64, source_id: i64) -> Result<bool> {
 
 pub fn search_group(filters: Filters) -> Result<Vec<Channel>> {
     let sql = get_conn()?;
-    let offset: u16 = filters.page as u16 * PAGE_SIZE as u16 - PAGE_SIZE as u16;
+    let offset = page_offset(filters.page);
     let query = filters.query.unwrap_or("".to_string());
     let media_types = filters.media_types.unwrap_or_else(|| vec![]);
     let keywords: Vec<String> = match filters.use_keywords {
@@ -819,7 +838,9 @@ pub fn search_group(filters: Filters) -> Result<Vec<Channel>> {
             sort_type::ALPHABETICAL_DESC => "DESC",
             _ => "ASC",
         };
-        sql_query += &format!("\nORDER BY name {}", order);
+        sql_query += &format!("\nORDER BY name {}, id", order);
+    } else {
+        sql_query += "\nORDER BY id";
     }
     sql_query += "\nLIMIT ?, ?";
     params.extend(to_to_sql(&keywords));
@@ -1144,4 +1165,66 @@ pub fn get_sources_by_type(source_type: u8) -> Result<Vec<Source>> {
         .filter_map(Result::ok)
         .collect();
     Ok(sources)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn in_memory_catalog() -> Connection {
+        let mut db = Connection::open_in_memory().unwrap();
+        run_main_migrations(&mut db).unwrap();
+        db
+    }
+
+    #[test]
+    fn xtream_refresh_keeps_the_local_id_when_url_and_name_change() {
+        let mut db = in_memory_catalog();
+        db.execute("INSERT INTO sources (id, name) VALUES (1, 'One'), (2, 'Two')", [])
+            .unwrap();
+        let tx = db.transaction().unwrap();
+        let mut channel = Channel {
+            id: None,
+            name: "Old name".into(),
+            url: Some("https://example.test/old".into()),
+            group: None,
+            image: None,
+            media_type: media_type::LIVESTREAM,
+            source_id: Some(1),
+            series_id: None,
+            group_id: None,
+            favorite: false,
+            stream_id: Some(42),
+            tv_archive: None,
+            season_id: None,
+            episode_num: None,
+        };
+        let original_id = insert_channel(&tx, channel.clone(), 100).unwrap();
+
+        channel.name = "New name".into();
+        channel.url = Some("https://example.test/new".into());
+        assert_eq!(insert_channel(&tx, channel.clone(), 101).unwrap(), original_id);
+        delete_stale(&tx, 1, 101).unwrap();
+        let stored: (String, String) = tx
+            .query_row("SELECT name, url FROM channels WHERE id = ?1", [original_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(stored, ("New name".into(), "https://example.test/new".into()));
+
+        channel.source_id = Some(2);
+        assert_ne!(insert_channel(&tx, channel.clone(), 102).unwrap(), original_id);
+        channel.source_id = Some(1);
+        channel.media_type = media_type::MOVIE;
+        channel.url = Some("https://example.test/movie".into());
+        assert_ne!(insert_channel(&tx, channel, 102).unwrap(), original_id);
+    }
+
+    #[test]
+    fn pagination_handles_large_pages_and_zero() {
+        assert_eq!(page_offset(0), 0);
+        assert_eq!(page_offset(1), 0);
+        assert_eq!(page_offset(256), 9_180);
+        assert_eq!(page_offset(65_536), 2_359_260);
+    }
 }

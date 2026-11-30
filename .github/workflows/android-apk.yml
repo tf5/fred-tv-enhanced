@@ -39,10 +39,14 @@ jobs:
             build-tools;${{ env.FRED_TV_ANDROID_BUILD_TOOLS }}
             ndk;${{ env.FRED_TV_ANDROID_NDK }}
 
+      - name: Run Rust regression tests
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal --target aarch64-linux-android
+          cargo +1.94.0 test --locked
+
       - name: Build Rust library for ARM64
         run: |
           export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${FRED_TV_ANDROID_NDK}"
-          rustup toolchain install 1.94.0 --profile minimal --target aarch64-linux-android
           cargo +1.94.0 install cargo-ndk --version 4.1.2 --locked
           cargo +1.94.0 ndk -t arm64-v8a --platform 24 \
             -o flutter/android/app/src/main/jniLibs build --release --locked

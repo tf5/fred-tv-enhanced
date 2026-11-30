@@ -100,7 +100,7 @@ impl From<crate::generated_proto::Filters> for crate::types::Filters {
             media_types: (!filters.media_types.is_empty())
                 .then(|| filters.media_types.into_iter().map(|m| m as u8).collect()),
             view_type: filters.view_type as u8,
-            page: filters.page as u8,
+            page: filters.page,
             series_id: filters.series_id,
             group_id: filters.group_id,
             use_keywords: filters.use_keywords,

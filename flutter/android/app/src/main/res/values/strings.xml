@@ -4,4 +4,6 @@
     <string name="exo_audio">Audio track</string>
     <string name="exo_subtitles">Subtitles</string>
     <string name="exo_zoom">Aspect ratio</string>
+    <string name="exo_playback_error">Playback failed</string>
+    <string name="exo_retry">Try again</string>
 </resources>

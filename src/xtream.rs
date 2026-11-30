@@ -150,14 +150,24 @@ pub async fn get_xtream(mut source: Source) -> Result<()> {
     Ok(())
 }
 
-async fn get_xtream_http_data<T>(mut url: Url, action: &str, user_agent: &String) -> Result<T>
+async fn get_xtream_http_data<T>(mut url: Url, action: &str, user_agent: &str) -> Result<T>
 where
     T: serde::de::DeserializeOwned,
 {
-    let client = Client::builder().user_agent(user_agent).build()?;
     url.query_pairs_mut().append_pair("action", action);
-    let data = client.get(url).send().await?.json::<T>().await?;
-    Ok(data)
+    fetch_json(url, user_agent).await
+}
+
+async fn fetch_json<T: serde::de::DeserializeOwned>(url: Url, user_agent: &str) -> Result<T> {
+    let client = Client::builder().user_agent(user_agent).build()?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?;
+    Ok(response.json().await.map_err(reqwest::Error::without_url)?)
 }
 
 fn process_xtream(
@@ -176,22 +186,18 @@ fn process_xtream(
         })
         .collect();
     let mut groups: HashMap<String, i64> = HashMap::new();
-    for live in streams {
-        let category_name = get_cat_name(&cats, get_serde_json_string(&live.category_id));
-        convert_xtream_live_to_channel(live, &source, stream_type.clone(), category_name)
-            .and_then(|mut channel| {
-                sql::set_channel_group_id(
-                    &mut groups,
-                    &mut channel,
-                    &tx,
-                    source.id.as_ref().unwrap(),
-                    modified,
-                )
-                .unwrap_or_else(|e| tracing::error!("{:?}", e));
-                sql::insert_channel(&tx, channel, modified)?;
-                Ok(())
-            })
-            .unwrap_or_else(|e| tracing::error!("{:?}", e));
+    let source_id = source.id.as_ref().context("missing source ID")?;
+    for stream in streams {
+        let category_name = get_cat_name(&cats, get_serde_json_string(&stream.category_id));
+        let mut channel = match convert_xtream_live_to_channel(stream, source, stream_type, category_name) {
+            Ok(channel) => channel,
+            Err(error) => {
+                tracing::warn!("Skipping invalid Xtream entry: {error:#}");
+                continue;
+            }
+        };
+        sql::set_channel_group_id(&mut groups, &mut channel, tx, source_id, modified)?;
+        sql::insert_channel(tx, channel, modified)?;
     }
     Ok(())
 }
@@ -470,8 +476,7 @@ fn episode_to_channel(
 async fn get_status(source: &mut Source) -> Result<(i64, XtreamStatus)> {
     let url = build_xtream_url(source)?;
     let user_agent = get_user_agent_from_source(&source)?;
-    let client = Client::builder().user_agent(user_agent).build()?;
-    let data = client.get(url).send().await?.json::<XtreamStatus>().await?;
+    let data = fetch_json(url, &user_agent).await?;
     Ok((source.id.context("no id")?, data))
 }
 
@@ -489,4 +494,38 @@ pub async fn get_all_expiries() -> Result<HashMap<i64, i64>> {
         })
         .collect();
     Ok(statuses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn xtream_http_error_keeps_status_but_omits_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let url = Url::parse(&format!("http://{address}/?username=test-user&password=test-secret"))
+            .unwrap();
+        let error = fetch_json::<serde_json::Value>(url, "Fred TV test")
+            .await
+            .unwrap_err();
+        let http_error = error.downcast_ref::<reqwest::Error>().unwrap();
+        assert_eq!(http_error.status(), Some(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(http_error.url().is_none());
+        assert!(!format!("{error:?}").contains("test-secret"));
+        server.await.unwrap();
+    }
 }

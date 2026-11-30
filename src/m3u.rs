@@ -1,6 +1,5 @@
-use std::io::Write;
-use std::path::PathBuf;
-use std::str::FromStr;
+use std::io::{Seek, Write};
+use std::path::Path;
 use std::sync::LazyLock;
 use std::{
     collections::HashMap,
@@ -10,12 +9,12 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use regex::{Captures, Regex};
-use rusqlite::Transaction;
+use rusqlite::Connection;
 use types::{Channel, Source};
 
 use crate::utils;
 use crate::{
-    media_type, source_type,
+    media_type,
     sql::{self, set_channel_group_id},
     types::{self, ChannelHttpHeaders},
     utils::get_user_agent_from_source,
@@ -39,124 +38,62 @@ static HTTP_REFERRER_REGEX: LazyLock<Regex> =
 static HTTP_USER_AGENT_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"http-user-agent=(?P<user_agent>.+)"#).unwrap());
 
-struct M3UProcessing {
-    channel_line: Option<String>,
-    channel_headers: Option<ChannelHttpHeaders>,
-    channel_headers_set: bool,
-    last_non_empty_line: Option<String>,
-    groups: HashMap<String, i64>,
-    source_id: i64,
-    modified: i64,
-    line_count: usize,
+pub fn read_m3u8(source: Source) -> Result<()> {
+    let path = source.url.as_deref().context("no file path found")?;
+    let file = File::open(path).context("Failed to open m3u8 file")?;
+    let mut sql = sql::get_conn()?;
+    refresh_playlist(&mut sql, source, BufReader::new(file))
 }
 
-pub fn read_m3u8(mut source: Source) -> Result<()> {
-    let path = match source.source_type {
-        source_type::M3U_LINK => get_tmp_path()?,
-        _ => source.url.clone().context("no file path found")?,
-    };
-    let file = File::open(path).context("Failed to open m3u8 file")?;
-    let reader = BufReader::new(file);
-    let mut lines = reader.lines().enumerate();
-    let mut sql = sql::get_conn()?;
+fn refresh_playlist(sql: &mut Connection, mut source: Source, reader: impl BufRead) -> Result<()> {
     let tx = sql.transaction()?;
     let modified = sql::start_refresh(&tx, &mut source)?;
-    let mut processing = M3UProcessing {
-        channel_headers: None,
-        channel_headers_set: false,
-        channel_line: None,
-        groups: HashMap::new(),
-        last_non_empty_line: None,
-        source_id: source.id.context("no source id")?,
-        modified,
-        line_count: 0,
-    };
-    while let Some((c1, l1)) = lines.next() {
-        processing.line_count = c1;
-        let l1 = match l1.with_context(|| format!("Failed to process line {c1}")) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!("{:?}", e);
+    let source_id = source.id.context("no source id")?;
+    let mut groups = HashMap::new();
+    let mut pending = None;
+    let mut headers = ChannelHttpHeaders::default();
+    let mut has_headers = false;
+    let mut imported = 0;
+
+    for (index, line) in reader.lines().enumerate() {
+        let line_number = index + 1;
+        let line = line.with_context(|| format!("Failed to read M3U line {line_number}"))?;
+        let line = line.trim().trim_start_matches('\u{feff}');
+        let tag = line.to_ascii_uppercase();
+        if tag.starts_with("#EXTINF:") {
+            if pending.is_some() {
+                bail!("Missing stream URL before M3U line {line_number}");
+            }
+            pending = Some(line.to_owned());
+            headers = ChannelHttpHeaders::default();
+            has_headers = false;
+        } else if tag.starts_with("#EXTVLCOPT:") && pending.is_some() {
+            has_headers |= set_http_headers(line, &mut headers);
+        } else if !line.is_empty() && !line.starts_with('#') {
+            let Some(entry) = pending.take() else {
                 continue;
-            }
-        };
-        let l1_upper = l1.to_uppercase();
-        if l1_upper.starts_with("#EXTINF") {
-            try_commit_channel(&mut processing, &tx);
-            processing.channel_line = Some(l1);
-            processing.channel_headers_set = false;
-        } else if l1_upper.starts_with("#EXTVLCOPT") {
-            if processing.channel_headers.is_none() {
-                processing.channel_headers = Some(ChannelHttpHeaders {
-                    ..Default::default()
-                });
-            }
-            if set_http_headers(
-                &l1,
-                processing.channel_headers.as_mut().context("no headers")?,
-            ) {
-                processing.channel_headers_set = true;
-            }
-        } else if !l1.trim().is_empty() {
-            processing.last_non_empty_line = Some(l1);
+            };
+            let mut channel = get_channel_from_lines(entry, line.to_owned(), source_id)
+                .with_context(|| format!("Invalid M3U channel at line {line_number}"))?;
+            set_channel_group_id(&mut groups, &mut channel, &tx, &source_id, modified)?;
+            let channel_id = sql::insert_channel(&tx, channel, modified)?;
+            sql::set_channel_headers(
+                &tx,
+                channel_id,
+                has_headers.then(|| std::mem::take(&mut headers)),
+            )?;
+            imported += 1;
         }
     }
-    try_commit_channel(&mut processing, &tx);
-    sql::delete_stale(&tx, processing.source_id, modified)?;
+    if pending.is_some() {
+        bail!("Missing stream URL at the end of the M3U playlist");
+    }
+    if imported == 0 {
+        bail!("No channels found in the M3U playlist");
+    }
+    sql::delete_stale(&tx, source_id, modified)?;
     sql::analyze(&tx)?;
     tx.commit()?;
-    Ok(())
-}
-
-fn try_commit_channel(processing: &mut M3UProcessing, tx: &Transaction) {
-    if let Some(channel) = processing.channel_line.take() {
-        if !processing.channel_headers_set {
-            processing.channel_headers = None;
-        }
-        commit_channel(
-            channel,
-            processing.last_non_empty_line.take(),
-            &mut processing.groups,
-            processing.channel_headers.take(),
-            processing.source_id,
-            processing.modified,
-            &tx,
-        )
-        .with_context(|| {
-            format!(
-                "Failed to process channel ending at line {}",
-                processing.line_count
-            )
-        })
-        .unwrap_or_else(|e| {
-            tracing::error!("{:?}", e);
-        });
-    }
-}
-
-fn commit_channel(
-    channel_line: String,
-    last_line: Option<String>,
-    groups: &mut HashMap<String, i64>,
-    headers: Option<ChannelHttpHeaders>,
-    source_id: i64,
-    modified: i64,
-    tx: &Transaction,
-) -> Result<()> {
-    let mut channel = get_channel_from_lines(
-        channel_line,
-        last_line.context("missing last line")?,
-        source_id,
-    )?;
-    set_channel_group_id(groups, &mut channel, tx, &source_id, modified).unwrap_or_else(|e| {
-        tracing::error!(
-            "Failed to set group id for channel: {}, Error: {:?}",
-            channel.name,
-            e
-        )
-    });
-    let channel_id = sql::insert_channel(tx, channel, modified)?;
-    sql::set_channel_headers(tx, channel_id, headers)?;
     Ok(())
 }
 
@@ -164,7 +101,11 @@ pub async fn get_m3u8_from_link(source: Source) -> Result<()> {
     let user_agent = get_user_agent_from_source(&source)?;
     let client = reqwest::Client::builder().user_agent(user_agent).build()?;
     let url = source.url.clone().context("Invalid source")?;
-    let mut response = client.get(&url).send().await?;
+    let mut response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
     if !response.status().is_success() {
         tracing::error!(
             "Failed to get m3u8 from link, status: {}",
@@ -175,20 +116,15 @@ pub async fn get_m3u8_from_link(source: Source) -> Result<()> {
             response.status()
         );
     }
-    let mut file = std::fs::File::create(get_tmp_path()?)?;
-    while let Some(chunk) = response.chunk().await? {
+    let directory = Path::new(utils::TEMP_PATH.get().context("no temp path")?);
+    std::fs::create_dir_all(directory)?;
+    let mut file = tempfile::tempfile_in(directory)?;
+    while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
         file.write_all(&chunk)?;
     }
-    read_m3u8(source)
-}
-
-fn get_tmp_path() -> Result<String> {
-    let mut path = PathBuf::from_str(utils::TEMP_PATH.get().context("no temp path")?)?;
-    if !path.exists() {
-        std::fs::create_dir_all(&path)?;
-    }
-    path.push("get.m3u");
-    Ok(path.to_string_lossy().to_string())
+    file.rewind()?;
+    let mut sql = sql::get_conn()?;
+    refresh_playlist(&mut sql, source, BufReader::new(file))
 }
 
 fn extract_non_empty_capture(caps: Captures) -> Option<String> {
@@ -278,8 +214,46 @@ fn get_media_type(url: String) -> u8 {
 
 #[cfg(test)]
 mod test_m3u {
+    use super::{get_channel_from_lines, refresh_playlist};
+    use crate::{source_type, sql::tests::in_memory_catalog, types::Source};
 
-    use crate::m3u::get_channel_from_lines;
+    #[test]
+    fn invalid_refresh_preserves_the_existing_catalog() {
+        let mut db = in_memory_catalog();
+        let source = Source {
+            id: None,
+            name: "Example".into(),
+            url: None,
+            url_origin: None,
+            username: None,
+            password: None,
+            source_type: source_type::M3U_LINK,
+            enabled: true,
+            user_agent: None,
+            stream_user_agent: None,
+            last_updated: None,
+        };
+        let valid = b"#EXTM3U\n#EXTINF:-1,Existing\nhttps://example.test/old\n";
+        refresh_playlist(&mut db, source.clone(), valid.as_slice()).unwrap();
+        db.execute_batch("UPDATE channels SET modified = 100; UPDATE sources SET last_updated = 100;")
+            .unwrap();
+
+        for invalid in [
+            b"<html>Temporarily unavailable</html>".as_slice(),
+            b"#EXTM3U\n#EXTINF:-1,New\nhttps://example.test/new\n#EXTINF:-1,Truncated\n".as_slice(),
+        ] {
+            assert!(refresh_playlist(&mut db, source.clone(), invalid).is_err());
+            let catalog: (i64, String, i64) = db
+                .query_row(
+                    "SELECT COUNT(*), MIN(channels.url), MIN(sources.last_updated)
+                     FROM channels JOIN sources ON sources.id = channels.source_id",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(catalog, (1, "https://example.test/old".into(), 100));
+        }
+    }
 
     #[test]
     fn test_get_channel_from_lines() {

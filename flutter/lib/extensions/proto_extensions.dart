@@ -54,12 +54,12 @@ extension SourceDomainExtension on Source {
 }
 
 extension FiltersDomainExtension on Filters {
-  pb.Filters toProto() => pb.Filters(
+  pb.Filters toProto({int? pageNumber}) => pb.Filters(
     query: query,
     sourceIds: sourceIds?.map(Int64.new) ?? [],
     mediaTypes: mediaTypes?.map((m) => pb.MediaType.valueOf(m.index)!) ?? [],
     viewType: pb.ViewType.valueOf(viewType.index),
-    page: page,
+    page: pageNumber ?? page,
     seriesId: seriesId != null ? Int64(seriesId!) : null,
     season: seasonId != null ? Int64(seasonId!) : null,
     groupId: groupId != null ? Int64(groupId!) : null,
