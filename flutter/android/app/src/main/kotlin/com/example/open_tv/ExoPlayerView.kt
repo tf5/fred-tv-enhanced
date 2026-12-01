@@ -31,6 +31,7 @@ import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
@@ -61,6 +62,37 @@ class ExoPlayerView(
     private val root: FrameLayout
     private val playbackError: View
     private val retryButton: View
+    private val playbackStats: TextView
+    private val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(context)
+    private var showStats = false
+    private val updateStats = object : Runnable {
+        override fun run() {
+            if (!showStats || stopped || inPip) return
+            val format = player.videoFormat
+            val resolution = if (format != null && format.width > 0 && format.height > 0) {
+                "${format.width} × ${format.height}"
+            } else {
+                "Unknown"
+            }
+            val frameRate = if (format != null && format.frameRate > 0) {
+                String.format(Locale.US, "%.1f fps", format.frameRate)
+            } else {
+                "Unknown"
+            }
+            val videoBitrate = format?.bitrate ?: Format.NO_VALUE
+            val codec = format?.sampleMimeType ?: "Unknown"
+            val estimate = bandwidthMeter.bitrateEstimate
+            playbackStats.text = listOf(
+                "Resolution: $resolution",
+                "Frame rate: $frameRate",
+                "Video bitrate: ${formatBitrate(videoBitrate.toLong())}",
+                "Estimated bandwidth: ${formatBitrate(estimate)}",
+                "Video codec: $codec",
+                String.format(Locale.US, "Buffered: %.1f s", player.totalBufferedDuration / 1000.0),
+            ).joinToString("\n")
+            handler.postDelayed(this, 1_000)
+        }
+    }
 
     private var zoomed = false
     private var reconnecting = false
@@ -110,6 +142,7 @@ class ExoPlayerView(
             .inflate(R.layout.exo_player_container, null) as FrameLayout
         root.keepScreenOn = true
         playerView = root.findViewById(R.id.player_view)
+        playbackStats = root.findViewById(R.id.playback_stats)
         playbackError = root.findViewById(R.id.playback_error)
         retryButton = root.findViewById(R.id.retry_playback)
         retryButton.setOnClickListener {
@@ -181,6 +214,29 @@ class ExoPlayerView(
             toggleZoom()
             playerView.showController()
         }
+        val statsButton = playerView.findViewById<View>(R.id.stats_button)
+        statsButton.setOnClickListener {
+            showStats = !showStats
+            statsButton.contentDescription = playerView.context.getString(
+                if (showStats) R.string.exo_hide_stats else R.string.exo_show_stats
+            )
+            updateStatsVisibility()
+            playerView.showController()
+        }
+    }
+
+    private fun formatBitrate(bitsPerSecond: Long): String =
+        if (bitsPerSecond > 0 && bitsPerSecond != Long.MAX_VALUE) {
+            String.format(Locale.US, "%.2f Mbps", bitsPerSecond / 1_000_000.0)
+        } else {
+            "Unknown"
+        }
+
+    private fun updateStatsVisibility() {
+        handler.removeCallbacks(updateStats)
+        val visible = showStats && !stopped && !inPip
+        playbackStats.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) handler.post(updateStats)
     }
 
     private fun tolerantLoadControl(): LoadControl =
@@ -233,6 +289,7 @@ class ExoPlayerView(
 
     fun onHostStop() {
         stopped = true
+        updateStatsVisibility()
         reconnecting = false
         handler.removeCallbacksAndMessages(null)
         if (isLive) {
@@ -246,6 +303,7 @@ class ExoPlayerView(
     fun onHostStart() {
         if (!stopped) return
         stopped = false
+        updateStatsVisibility()
         if (isLive && playbackError.visibility != View.VISIBLE) {
             reconnectAttempts = 0
             startPlayback()
@@ -270,6 +328,7 @@ class ExoPlayerView(
 
     fun onPipModeChanged(inPip: Boolean) {
         this.inPip = inPip
+        updateStatsVisibility()
         if (inPip) playerView.hideController()
         playerView.useController = !inPip
         if (!inPip) holdControllerWhenIdle()

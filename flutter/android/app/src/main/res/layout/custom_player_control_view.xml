@@ -39,6 +39,16 @@
             android:maxLines="1"
             android:textColor="@android:color/white"
             android:textSize="18sp" />
+
+        <ImageButton
+            android:id="@+id/stats_button"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/exo_show_stats"
+            android:padding="10dp"
+            android:src="@android:drawable/ic_menu_info_details"
+            android:tint="@android:color/white" />
     </LinearLayout>
 
     <FrameLayout

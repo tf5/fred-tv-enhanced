@@ -48,6 +48,7 @@ class _ChannelTileState extends State<ChannelTile> {
   final _statesController = WidgetStatesController();
   Timer? _longPressTimer;
   bool _longPressTriggered = false;
+  bool _updatingFavorite = false;
   bool _selectKeyDown = false;
   InteractiveInkFeature? _inkFeature;
   BuildContext? _innerContext;
@@ -153,6 +154,9 @@ class _ChannelTileState extends State<ChannelTile> {
   }
 
   Future<void> favorite() async {
+    if (_updatingFavorite) return;
+    _updatingFavorite = true;
+    try {
     await Error.tryAsyncNoLoading(() async {
       final isFavorite = !widget.channel.favorite;
       if (widget.channel.mediaType == MediaType.group) {
@@ -173,6 +177,9 @@ class _ChannelTileState extends State<ChannelTile> {
         ),
       );
     });
+    } finally {
+      _updatingFavorite = false;
+    }
   }
 
   Future<int?> _handleSeries() async {

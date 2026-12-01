@@ -76,11 +76,13 @@ class _HomeState extends State<Home> {
     }
     if (widget.home.filters.sourceIds == null) {
       final sources = await NativeBridge.instance.getEnabledSourcesMinimal();
+      if (!mounted) return;
       widget.home.filters.sourceIds = sources;
     }
     if (widget.home.filters.mediaTypes == null ||
         widget.home.filters.sort == null) {
       final settings = await NativeBridge.instance.getSettings();
+      if (!mounted) return;
       widget.home.filters.mediaTypes ??= settings.getMediaTypes();
       widget.home.filters.sort ??= settings.defaultSort;
     }
@@ -186,6 +188,7 @@ class _HomeState extends State<Home> {
   }
 
   void _scrollListener() {
+    if (!mounted || !_scrollController.hasClients) return;
     final bool shouldShow = _scrollController.offset > 200;
 
     if (scrolledDeepEnough != shouldShow) {

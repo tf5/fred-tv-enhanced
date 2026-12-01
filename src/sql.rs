@@ -972,18 +972,7 @@ pub fn source_name_exists(name: &str) -> Result<bool> {
 pub fn favorite_channel(channel_id: i64, favorite: bool) -> Result<()> {
     if channel_id < 0 {
         let sql = get_conn()?;
-        if favorite {
-            sql.execute(
-                "INSERT OR IGNORE INTO user_db.favorite_groups (source_id, group_name) SELECT source_id, name FROM groups WHERE id = ?",
-                [-channel_id],
-            )?;
-        } else {
-            sql.execute(
-                "DELETE FROM user_db.favorite_groups WHERE (source_id, group_name) = (SELECT source_id, name FROM groups WHERE id = ?)",
-                [-channel_id],
-            )?;
-        }
-        return Ok(());
+        return favorite_group(&sql, -channel_id, favorite);
     }
     let sql = get_user_conn()?;
     sql.execute(
@@ -995,6 +984,29 @@ pub fn favorite_channel(channel_id: i64, favorite: bool) -> Result<()> {
         params![channel_id, favorite],
     )?;
     Ok(())
+}
+
+fn favorite_group(sql: &Connection, group_id: i64, favorite: bool) -> Result<()> {
+        let group_exists = sql.query_row(
+            "SELECT EXISTS(SELECT 1 FROM groups WHERE id = ?)",
+            [group_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !group_exists {
+            return Err(anyhow!("The group is no longer available. Reload the categories and try again."));
+        }
+        if favorite {
+            sql.execute(
+                "INSERT OR IGNORE INTO user_db.favorite_groups (source_id, group_name) SELECT source_id, name FROM groups WHERE id = ?",
+                [group_id],
+            )?;
+        } else {
+            sql.execute(
+                "DELETE FROM user_db.favorite_groups WHERE (source_id, group_name) = (SELECT source_id, name FROM groups WHERE id = ?)",
+                [group_id],
+            )?;
+        }
+        Ok(())
 }
 
 pub fn get_sources() -> Result<Vec<Source>> {
@@ -1208,6 +1220,50 @@ pub(crate) mod tests {
         let mut db = Connection::open_in_memory().unwrap();
         run_main_migrations(&mut db).unwrap();
         db
+    }
+
+    #[test]
+    fn favorite_group_survives_catalog_recreation_and_is_scoped_to_the_source() {
+        let db = in_memory_catalog();
+        db.execute_batch(
+            "ATTACH DATABASE ':memory:' AS user_db;
+             CREATE TABLE user_db.favorite_groups (
+               source_id INTEGER NOT NULL,
+               group_name TEXT NOT NULL,
+               PRIMARY KEY (source_id, group_name)
+             );
+             INSERT INTO sources (id, name) VALUES (1, 'One'), (2, 'Two');
+             INSERT INTO groups (id, name, source_id) VALUES
+               (1, 'Portugal', 1), (2, 'Portugal', 2);",
+        )
+        .unwrap();
+        favorite_group(&db, 1, true).unwrap();
+        db.execute("DELETE FROM groups WHERE id = 1", []).unwrap();
+        db.execute(
+            "INSERT INTO groups (id, name, source_id) VALUES (3, 'Portugal', 1)",
+            [],
+        )
+        .unwrap();
+        let matching_ids: Vec<i64> = db
+            .prepare(
+                "SELECT groups.id FROM groups
+                 JOIN user_db.favorite_groups f
+                 ON f.source_id = groups.source_id AND f.group_name = groups.name
+                 ORDER BY groups.id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(matching_ids, vec![3]);
+        favorite_group(&db, 3, false).unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM user_db.favorite_groups", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(favorite_group(&db, 99, true).is_err());
     }
 
     #[test]

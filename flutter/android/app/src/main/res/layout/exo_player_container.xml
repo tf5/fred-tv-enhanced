@@ -15,6 +15,19 @@
         app:auto_show="false"
         app:controller_layout_id="@layout/custom_player_control_view" />
 
+    <TextView
+        android:id="@+id/playback_stats"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="64dp"
+        android:layout_marginEnd="12dp"
+        android:background="@color/exo_black_opacity_60"
+        android:padding="10dp"
+        android:textColor="@android:color/white"
+        android:textSize="13sp"
+        android:visibility="gone" />
+
     <LinearLayout
         android:id="@+id/playback_error"
         android:layout_width="wrap_content"

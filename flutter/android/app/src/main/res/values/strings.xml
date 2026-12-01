@@ -6,4 +6,6 @@
     <string name="exo_zoom">Aspect ratio</string>
     <string name="exo_playback_error">Playback failed</string>
     <string name="exo_retry">Try again</string>
+    <string name="exo_show_stats">Show playback statistics</string>
+    <string name="exo_hide_stats">Hide playback statistics</string>
 </resources>
