@@ -6,6 +6,7 @@ import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.util.Rational
 import android.view.KeyEvent
@@ -23,15 +24,17 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.datasource.DataSourceException
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
-import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
@@ -41,6 +44,8 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.platform.PlatformView
 import java.net.SocketTimeoutException
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class ExoPlayerView(
     context: Context,
@@ -63,8 +68,30 @@ class ExoPlayerView(
     private val playbackError: View
     private val retryButton: View
     private val playbackStats: TextView
-    private val bandwidthMeter = DefaultBandwidthMeter.getSingletonInstance(context)
     private var showStats = false
+    private val measuringTraffic = AtomicBoolean(false)
+    private val transferredBytes = AtomicLong(0)
+    private var measurementStartedAt = 0L
+    private var measuredBitrate: Double? = null
+    private val trafficListener = object : TransferListener {
+        override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+            if (isNetwork && measuringTraffic.get()) transferredBytes.addAndGet(bytesTransferred.toLong())
+        }
+        override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+    }
+    private val measureTraffic = object : Runnable {
+        override fun run() {
+            if (!measuringTraffic.get()) return
+            val now = SystemClock.elapsedRealtime()
+            val elapsedMs = now - measurementStartedAt
+            val bytes = transferredBytes.getAndSet(0)
+            measuredBitrate = if (elapsedMs > 0) bytes * 8.0 / elapsedMs / 1000.0 else null
+            measurementStartedAt = now
+            handler.postDelayed(this, 5_000)
+        }
+    }
     private val updateStats = object : Runnable {
         override fun run() {
             if (!showStats || stopped || inPip) return
@@ -81,12 +108,14 @@ class ExoPlayerView(
             }
             val videoBitrate = format?.bitrate ?: Format.NO_VALUE
             val codec = format?.sampleMimeType ?: "Unknown"
-            val estimate = bandwidthMeter.bitrateEstimate
+            val currentTraffic = measuredBitrate?.let {
+                String.format(Locale.US, "%.2f Mbps", it)
+            } ?: "Measuring…"
             playbackStats.text = listOf(
                 "Resolution: $resolution",
                 "Frame rate: $frameRate",
                 "Video bitrate: ${formatBitrate(videoBitrate.toLong())}",
-                "Estimated bandwidth: ${formatBitrate(estimate)}",
+                "Player download (5 s): $currentTraffic",
                 "Video codec: $codec",
                 String.format(Locale.US, "Buffered: %.1f s", player.totalBufferedDuration / 1000.0),
             ).joinToString("\n")
@@ -162,6 +191,7 @@ class ExoPlayerView(
         (params["origin"] as? String)?.takeIf { it.isNotEmpty() }?.let { headers["Origin"] = it }
         val userAgent = params["userAgent"] as? String
         return DefaultHttpDataSource.Factory()
+            .setTransferListener(trafficListener)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(HTTP_CONNECT_TIMEOUT_MS)
             .setReadTimeoutMs(HTTP_READ_TIMEOUT_MS)
@@ -234,9 +264,18 @@ class ExoPlayerView(
 
     private fun updateStatsVisibility() {
         handler.removeCallbacks(updateStats)
+        handler.removeCallbacks(measureTraffic)
         val visible = showStats && !stopped && !inPip
+        measuringTraffic.set(false)
+        transferredBytes.set(0)
+        measuredBitrate = null
         playbackStats.visibility = if (visible) View.VISIBLE else View.GONE
-        if (visible) handler.post(updateStats)
+        if (visible) {
+            measurementStartedAt = SystemClock.elapsedRealtime()
+            measuringTraffic.set(true)
+            handler.postDelayed(measureTraffic, 5_000)
+            handler.post(updateStats)
+        }
     }
 
     private fun tolerantLoadControl(): LoadControl =
@@ -585,6 +624,7 @@ class ExoPlayerView(
     override fun getView(): View = root
 
     override fun dispose() {
+        measuringTraffic.set(false)
         if (active === this) active = null
         methodChannel.setMethodCallHandler(null)
         handler.removeCallbacksAndMessages(null)
