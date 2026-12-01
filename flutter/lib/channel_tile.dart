@@ -286,32 +286,34 @@ class _ChannelTileState extends State<ChannelTile> {
                   flex: 3,
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 20.0),
-                      child: Align(
+                    child: Align(
                       alignment: Alignment.centerLeft,
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                        Text(
-                        widget.channel.name,
-                        textAlign: TextAlign.left,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: Theme.of(
-                            context,
-                          ).textTheme.titleMedium?.fontSize!,
-                          fontWeight: FontWeight.w600,
-                        ),
-                        if (widget.channel.mediaType == MediaType.group &&
-                            widget.channel.group != null)
-                          Text(widget.channel.group!, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            widget.channel.name,
+                            textAlign: TextAlign.left,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: Theme.of(context).textTheme.titleMedium?.fontSize,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          if (widget.channel.mediaType == MediaType.group &&
+                              widget.channel.group != null)
+                            Text(
+                              widget.channel.group!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ],
                         ),
                       ),
                     ),
                   ),
-                ),
                 if (widget.channel.mediaType == MediaType.group)
                   IconButton(
                     tooltip: widget.channel.favorite
